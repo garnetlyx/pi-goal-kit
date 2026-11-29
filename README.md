@@ -53,7 +53,7 @@ install. Use `pi config` to disable any you don't want.
 | Extension | What it does | Tools / commands |
 |---|---|---|
 | [reminder-hook](extensions/reminder-hook/docs/DESIGN.md) | Park any wait, resume on a predicate | `set_reminder`, `cancel_reminder` / `/reminders`, `/cancel-reminder` |
-| [todo](extensions/todo/docs/DESIGN.md) | Task list with a wait-aware completion nudge | `todo` / `/todos` |
+| [todo](extensions/todo/docs/DESIGN.md) | Task list with a wait-aware completion nudge | `todo` / `/todos [show\|hide]` |
 | [subagent](extensions/subagent/docs/DESIGN.md) | Non-blocking delegation, no allowlist | `dispatch`, `dispatch_status`, `dispatch_cancel`, `subagent_roles` / `/subagent`, `/subagents` |
 | [gated-goal](extensions/gated-goal/docs/DESIGN.md) | Six-phase loop behind a frozen plan | `freeze_plan`, `confirm_done`, `reject_done` / `/gated-goal`, `/gated-goal-exit`, `/gated-goal-status` |
 
@@ -69,9 +69,12 @@ a new canned tool per wait type. The conversation never blocks.
 the agent stops with incomplete todos *and nothing else is being waited on*, a
 follow-up nudges it to continue. A naive nudge fires on every stop, including
 correct ones ("the build is running"), which teaches the agent to ignore it.
-This one stays silent while any wait is active. Long lists fold in the widget
-(done items first, then earliest); `/todos` opens a scrollable popup with the
-whole list.
+This one stays silent while any wait is active. The widget starts as a single
+row — counts plus the item in progress — so it never crowds out the
+conversation; `/todos show` expands it (one row per item, about a quarter of
+the terminal height, at most 10 lines; long lists fold done items first, then
+earliest) and `/todos hide` collapses it again. `/todos` opens a scrollable
+popup with the whole list, the selected item wrapped in full.
 
 **subagent** — delegates a self-contained task to a model in a separate `pi`
 subprocess with its own context, tool whitelist, and timeout. User config

@@ -8,6 +8,8 @@
  * as of that point in history.
  *
  * A persistent widget below the editor shows the list whenever it is non-empty.
+ * It starts collapsed to a single summary row; `/todos show` expands it to the
+ * list and `/todos hide` collapses it again.
  *
  * On `agent_settled`, if any todo is still incomplete (todo or pending) and no
  * other "wait" is active (no running subagent, no pending reminder, etc.), the
@@ -36,6 +38,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { StringEnum } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { type AutocompleteItem, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import {
 	buildTodos,
@@ -86,10 +89,25 @@ function isIncomplete(t: Todo): boolean {
 	return t.status !== "done";
 }
 
-// pi's interactive mode renders at most 10 widget lines per widget and, beyond
-// that, bluntly cuts the tail ("... (widget truncated)"). Stay under the cap:
-// 1 header + up to 9 items, or 1 header + 8 items + 1 summary when folded.
+// pi's interactive mode renders at most 10 lines per string-array widget and,
+// beyond that, bluntly cuts the tail ("... (widget truncated)"). Stay under the
+// cap: 1 header + up to 9 items, or 1 header + 8 items + 1 summary when folded.
+// The TUI widget keeps the same ceiling even though a component widget is not
+// capped by pi, because the widget sits between the conversation and the
+// editor and every row it takes is a row of conversation the user loses.
 const MAX_WIDGET_LINES = 10;
+/** Smallest useful folded widget: header + 2 items + summary. */
+const MIN_WIDGET_LINES = 4;
+/** Share of the terminal's rows the widget may take. */
+const WIDGET_ROW_SHARE = 0.25;
+
+/** Line budget for the widget on a terminal `rows` tall: about a quarter of
+ * the screen, clamped to [MIN_WIDGET_LINES, MAX_WIDGET_LINES]. Unknown height
+ * gets the full cap. Pure — exported for tests. */
+export function widgetBudget(rows: number | undefined): number {
+	if (!rows || !Number.isFinite(rows) || rows <= 0) return MAX_WIDGET_LINES;
+	return Math.max(MIN_WIDGET_LINES, Math.min(MAX_WIDGET_LINES, Math.floor(rows * WIDGET_ROW_SHARE)));
+}
 
 /** Which items a size-capped widget should show, and what got folded away.
  * Pure — keep exported for tests. */
@@ -119,14 +137,16 @@ export function chooseWidgetWindow(
 const DIM = "\x1b[2m";
 const UNDIM = "\x1b[22m";
 
-/** Widget lines for a todo list, budgeted to MAX_WIDGET_LINES. */
-export function widgetLines(todos: Todo[]): string[] {
+/** Widget lines for a todo list, budgeted to `maxLines` (clamped to
+ * [3, MAX_WIDGET_LINES]: header + 1 item + summary is the floor). */
+export function widgetLines(todos: Todo[], maxLines: number = MAX_WIDGET_LINES): string[] {
+	const budget = Math.max(3, Math.min(MAX_WIDGET_LINES, Math.floor(maxLines)));
 	const done = todos.filter((t) => t.status === "done").length;
 	const lines: string[] = [`Todos (${done}/${todos.length})`];
 	let visible = todos;
 	let folded: ReturnType<typeof chooseWidgetWindow> | undefined;
-	if (todos.length > MAX_WIDGET_LINES - 1) {
-		folded = chooseWidgetWindow(todos, MAX_WIDGET_LINES - 2); // -2: header + summary
+	if (todos.length > budget - 1) {
+		folded = chooseWidgetWindow(todos, budget - 2); // -2: header + summary
 		visible = folded.visible;
 	}
 	for (const t of visible) {
@@ -143,6 +163,65 @@ export function widgetLines(todos: Todo[]): string[] {
 	return lines;
 }
 
+const SHOW_HINT = "/todos show";
+/** Narrowest item fragment worth showing in the collapsed row. */
+const MIN_COLLAPSED_ITEM = 8;
+
+/** The one row the widget shows while collapsed (the default, and after
+ * `/todos hide`): the counts, the item in progress (first `pending`, else
+ * first `todo`), and how to expand. With a `width`, the counts and the hint
+ * stay whole and the item text gives way; a row too narrow for a useful item
+ * fragment drops it. Without one (non-TUI), nothing is clipped. Pure —
+ * exported for tests. */
+export function collapsedLine(todos: Todo[], width?: number): string {
+	const done = todos.filter((t) => t.status === "done").length;
+	const head = `Todos (${done}/${todos.length})`;
+	const tail = `${DIM} · ${SHOW_HINT}${UNDIM}`;
+	const current = todos.find((t) => t.status === "pending") ?? todos.find((t) => t.status === "todo");
+	const item = current ? ` · ${STATUS_GLYPH[current.status]} #${current.id} ${current.text}` : "";
+	if (width === undefined) return head + item + tail;
+	const room = width - visibleWidth(head) - visibleWidth(tail);
+	if (!item || room < MIN_COLLAPSED_ITEM) return truncateToWidth(head + tail, width, "…");
+	return head + truncateToWidth(item, room, "…") + tail;
+}
+
+/** Terminal rows of the TUI widget: the height-budgeted lines, each clipped to
+ * one row with `…` and indented by one column like pi's own string widgets.
+ * A string-array widget goes through pi's word-wrapping Text, so one long item
+ * could take several rows; clipping keeps rows == lines. `collapsed` (the
+ * default, until `/todos show`) renders the single `collapsedLine` row. Pure —
+ * exported for tests. */
+export function widgetRows(todos: Todo[], width: number, rows: number | undefined, collapsed = false): string[] {
+	const pad = width > 2 ? 1 : 0;
+	const inner = Math.max(0, width - pad * 2);
+	const indent = " ".repeat(pad);
+	if (collapsed) return [indent + collapsedLine(todos, inner)];
+	return widgetLines(todos, widgetBudget(rows)).map((line) => indent + truncateToWidth(line, inner, "…"));
+}
+
+/** What `/todos <args>` asks for. Pure — exported for tests. */
+export type TodosCommand = { type: "panel" } | { type: "hide" } | { type: "show" } | { type: "usage"; arg: string };
+
+export function parseTodosArgs(args: string | undefined): TodosCommand {
+	const arg = (args ?? "").trim().toLowerCase();
+	if (arg === "") return { type: "panel" };
+	if (arg === "hide") return { type: "hide" };
+	if (arg === "show") return { type: "show" };
+	return { type: "usage", arg };
+}
+
+const TODOS_ARGS: AutocompleteItem[] = [
+	{ value: "show", label: "show", description: "Expand the todo widget to the list" },
+	{ value: "hide", label: "hide", description: "Collapse the todo widget to one row" },
+];
+
+/** Argument completions for `/todos`. Pure — exported for tests. */
+export function todosArgCompletions(prefix: string): AutocompleteItem[] | null {
+	const p = prefix.trim().toLowerCase();
+	const matches = TODOS_ARGS.filter((o) => o.value.startsWith(p));
+	return matches.length > 0 ? matches : null;
+}
+
 export default function (pi: ExtensionAPI) {
 	const baseDir = dirname(fileURLToPath(import.meta.url));
 
@@ -154,6 +233,12 @@ export default function (pi: ExtensionAPI) {
 
 	let todos: Todo[] = [];
 	let nextId = 1;
+	// The widget starts collapsed to one row so the list never crowds out the
+	// conversation; `/todos show` expands it and `/todos hide` collapses it
+	// again. A display preference of this extension instance, not session
+	// state — it is not persisted, and pi re-creates extensions on launch and on
+	// every session switch, so each of those starts collapsed again.
+	let collapsed = true;
 	// Signature of the incomplete set at the last nudge, to de-dup repeated
 	// nudges when nothing changed. Empty = nothing nudged yet.
 	let lastNudgeSignature = "";
@@ -174,7 +259,23 @@ export default function (pi: ExtensionAPI) {
 			ctx.ui.setWidget("todo", undefined, { placement: "belowEditor" });
 			return;
 		}
-		ctx.ui.setWidget("todo", widgetLines(todos), { placement: "belowEditor" });
+		if (ctx.mode !== "tui") {
+			// RPC and other UIs take string arrays only (factories are dropped).
+			ctx.ui.setWidget("todo", collapsed ? [collapsedLine(todos)] : widgetLines(todos), { placement: "belowEditor" });
+			return;
+		}
+		// A component, not a string array: it reads the terminal height on
+		// every render (so a resize re-budgets it) and never wraps an item.
+		const snapshot = todos.map((t) => ({ ...t }));
+		const asRow = collapsed;
+		ctx.ui.setWidget(
+			"todo",
+			(tui) => ({
+				render: (width: number) => widgetRows(snapshot, width, tui.terminal?.rows, asRow),
+				invalidate: () => {},
+			}),
+			{ placement: "belowEditor" },
+		);
 	};
 
 	pi.on("session_start", async (_event, ctx) => reconstructState(ctx));
@@ -270,7 +371,7 @@ export default function (pi: ExtensionAPI) {
 		label: "Todo",
 		description: [
 			"Manage a task list. Statuses: todo (not started), pending (in progress / blocked), done.",
-			"A widget below the editor shows the list while non-empty.",
+			"A one-row summary widget below the editor shows the list while non-empty (the user can expand it).",
 			"Actions: list, add (text), set (id, status), remove (id), clear.",
 			"Mark items done as soon as their work is finished — a nudge fires if the agent stops with incomplete todos.",
 		].join("\n"),
@@ -357,8 +458,23 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("todos", {
-		description: "Show all todos in a scrollable popup",
-		handler: async (_args, ctx) => {
+		description: "Show all todos in a scrollable popup; /todos show expands the one-row widget to the list, /todos hide collapses it",
+		getArgumentCompletions: (prefix: string) => todosArgCompletions(prefix),
+		handler: async (args, ctx) => {
+			const command = parseTodosArgs(args);
+			if (command.type === "usage") {
+				ctx.ui.notify(`Unknown /todos argument "${command.arg}" — use /todos, /todos hide, or /todos show`, "warning");
+				return;
+			}
+			if (command.type === "hide" || command.type === "show") {
+				collapsed = command.type === "hide";
+				renderWidget(ctx);
+				ctx.ui.notify(
+					collapsed ? "Todo widget collapsed to one row — /todos show to expand" : "Todo widget expanded",
+					"info",
+				);
+				return;
+			}
 			if (todos.length === 0) {
 				ctx.ui.notify("No todos", "info");
 				return;

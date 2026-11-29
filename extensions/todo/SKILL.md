@@ -79,6 +79,12 @@ The list is stored in tool-result details (not external files), so it is
 automatically correct for the current branch — forking or navigating the
 session tree restores the state as of that point in history.
 
-Long lists (10+ items) are folded in the below-editor widget — done items
-first, then the earliest — with a `… N hidden — /todos for all` summary line.
-`/todos` opens a scrollable popup showing every item.
+The below-editor widget starts collapsed to one row: the done/total counts
+and the item in progress (first `pending`, else first `todo`). Keeping exactly
+one item `pending` while you work on it makes that row show what you are
+doing. The user can expand it with `/todos show` (and collapse it with `/todos
+hide`); expanded, each item takes one row (long text is clipped with `…`) and
+the widget takes about a quarter of the terminal height, at most 10 lines,
+folding done items first, then the earliest. `/todos` opens a scrollable popup
+showing every item; the selected one wraps to its full text. Short, specific
+item text reads best in the widget.

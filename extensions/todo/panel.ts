@@ -8,6 +8,9 @@
  * the summary riding the top border, cursor-following viewport, above/below
  * counters, and a key-hint footer.
  *
+ * Rows are clipped to one line except the selected one, which wraps to show
+ * the item's full text (the widget clips every item to a single row).
+ *
  * ↑/↓/j/k move (viewport follows), pgup/pgdn/home/end jump, esc/q/enter back.
  * A 1s signature poll re-renders when the underlying list changes, so items
  * the agent completes while the panel is open flip to done live.
@@ -17,7 +20,7 @@
  */
 
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import type { Todo } from "./snapshot.ts";
 
 const GLYPH: Record<Todo["status"], string> = {
@@ -55,6 +58,20 @@ export function windowRange(selected: number, count: number, maxVisible: number)
 	// Center the cursor in the window, but never scroll past either end.
 	const start = Math.max(0, Math.min(selected - Math.floor(cap / 2), count - cap));
 	return { start, end: start + cap };
+}
+
+/** The selected item's text wrapped to `width` columns, at most `maxRows`
+ * rows; a clipped tail ends in `…`. Every other row in the panel (and the
+ * below-editor widget) is clipped to one line, so this is where a long item's
+ * full text is read. Pure. */
+export function wrapSelected(text: string, width: number, maxRows: number): string[] {
+	const w = Math.max(1, width);
+	const rows = wrapTextWithAnsi(text, w);
+	const cap = Math.max(1, maxRows);
+	if (rows.length <= cap) return rows;
+	const kept = rows.slice(0, cap);
+	kept[cap - 1] = truncateToWidth(`${kept[cap - 1]}…`, w, "…");
+	return kept;
 }
 
 /** truncate a string to a visible cell width, aware of wide chars (CJK) and ANSI codes. */
@@ -112,7 +129,13 @@ export async function openTodosPanel(ctx: ExtensionContext, getTodos: () => Todo
 			const maxVisible = Math.max(3, Math.min(20, maxBox - 5));
 			if (todos.length === 0) selected = 0;
 			else selected = Math.max(0, Math.min(selected, todos.length - 1));
-			const { start, end } = windowRange(selected, todos.length, maxVisible);
+			// The selected item wraps to its full text; its extra rows come out of
+			// the item window so the box height stays within budget.
+			const PREFIX = 4; // "› ○ "
+			const sel = todos[selected];
+			const selRows = sel ? wrapSelected(`#${sel.id} ${sel.text}`, innerWidth - PREFIX, Math.max(1, maxVisible - 2)) : [];
+			const slots = Math.max(1, maxVisible - Math.max(0, selRows.length - 1));
+			const { start, end } = windowRange(selected, todos.length, slots);
 
 			const body: string[] = [];
 			if (start > 0) body.push(fg ? fg("muted", `  … ${start} above`) : `  … ${start} above`);
@@ -123,7 +146,10 @@ export async function openTodosPanel(ctx: ExtensionContext, getTodos: () => Todo
 				const icon = t.status === "done" && fg ? fg("success", GLYPH[t.status]) : GLYPH[t.status];
 				let text: string;
 				if (i === selected) {
-					text = fg ? fg("accent", `#${t.id} ${t.text}`) : `#${t.id} ${t.text}`;
+					const accent = (r: string) => (fg ? fg("accent", r) : r);
+					body.push(trunc(`${marker} ${icon} ${accent(selRows[0] ?? "")}`, innerWidth));
+					for (const row of selRows.slice(1)) body.push(trunc(`${" ".repeat(PREFIX)}${accent(row)}`, innerWidth));
+					continue;
 				} else if (t.status === "done") {
 					text = fg ? fg("dim", `#${t.id} ${t.text}`) : `#${t.id} ${t.text}`;
 				} else {

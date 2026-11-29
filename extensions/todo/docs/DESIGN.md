@@ -92,21 +92,51 @@ emission, never a loop.
 
 ## Widget
 
-`ctx.ui.setWidget("todo", lines, { placement: "belowEditor" })` whenever the
+`ctx.ui.setWidget("todo", …, { placement: "belowEditor" })` whenever the
 list changes. Empty list clears the widget (`setWidget("todo", undefined)`);
 a fully-done list stays visible (folded to the latest done items) so the user
 can see what was accomplished this round. `clear` empties it.
 Each line: `<glyph> #<id> <text>` where glyph is `○` (todo), `◐` (pending),
 `✓` (done, dimmed).
 
-pi's interactive mode renders at most 10 widget lines per widget and cuts the
-tail beyond that (`... (widget truncated)`). The widget budgets itself to stay
-under the cap (`MAX_WIDGET_LINES` in `index.ts`): up to 9 items fit whole; a
-longer list is folded to 8 items plus a dim summary line — `done` items are
-dropped first (the header already counts them), then the earliest items, so
-the latest incomplete work stays visible (`chooseWidgetWindow`, pure, exported
-for tests). The summary reads e.g. `… 3 done, 2 earlier hidden — /todos for
-all`.
+The widget sits between the conversation and the editor, so every row it
+takes is a row of conversation the user cannot see.
+
+**Collapsed by default.** The widget starts as a single row (`collapsedLine`,
+pure, exported for tests): `Todos (done/total) · <glyph> #<id> <text> · /todos
+show`, where the item is the one in progress — the first `pending`, else the
+first `todo`, none when everything is done. The counts and the hint stay whole
+and the item text gives way on a narrow row; below 8 columns of room the item
+is dropped. `/todos show` expands the widget to the list, `/todos hide`
+collapses it again (both complete as `/todos` arguments; anything else is a
+usage warning that changes nothing). The choice is a display preference held
+in the extension instance, not session state: it survives list changes but is
+not persisted, and pi re-creates extensions on every launch and session switch
+(`/new`, `/resume`, fork), so each of those starts collapsed again.
+
+Expanded, two rules keep it small:
+
+- **One terminal row per line.** In the TUI the widget is a component, not a
+  string array: pi wraps string-array widget lines with its word-wrapping
+  `Text`, so a long item (a typical agent-written todo is a sentence or two)
+  took two or three rows each and a ten-line widget could cover twenty-plus
+  rows. The component clips each line to the width with `…` instead
+  (`widgetRows`, pure, exported for tests); the full text is in `/todos`.
+- **A height budget.** The widget gets about a quarter of the terminal's rows,
+  clamped to [4, 10] lines (`widgetBudget`): 4 is header + 2 items + summary,
+  10 is pi's cap for string-array widgets (`MAX_WIDGET_LINES` in `index.ts`).
+  The component reads the terminal height on every render, so a resize
+  re-budgets it. An unknown height gets the full 10.
+
+When the list exceeds the budget it is folded to `budget - 2` items plus a dim
+summary line — `done` items are dropped first (the header already counts
+them), then the earliest items, so the latest incomplete work stays visible
+(`chooseWidgetWindow`, pure, exported for tests). The summary reads e.g.
+`… 3 done, 2 earlier hidden — /todos for all`.
+
+Non-TUI modes get the string-array form (the unclipped `collapsedLine`, or
+`widgetLines` with the 10-line budget when expanded): RPC drops component
+factories, and its client wraps or clips on its own.
 
 ## `/todos` popup
 
@@ -114,7 +144,11 @@ all`.
 the same visual pattern as the `/subagents` panel and the `/reminders` view —
 bordered box with the `Todos (done/total)` summary riding the top border, a
 cursor-following windowed list (`↑↓/jk`, pgup/pgdn, home/end), above/below
-counters, and a key-hint footer. A 1s signature poll re-renders when the list
+counters, and a key-hint footer. Rows are clipped to one line except the
+selected one, which wraps to the item's full text (`wrapSelected`, capped to
+the window so the box keeps its height; the wrapped rows come out of the item
+window) — this is where a long item clipped in the widget is read in full.
+A 1s signature poll re-renders when the list
 changes underneath, so items the agent completes while the panel is open flip
 to done live. `esc`/`q`/`enter` closes. Non-TUI modes fall back to notifying
 the widget lines as text. The popup is display-only — mutations go through
